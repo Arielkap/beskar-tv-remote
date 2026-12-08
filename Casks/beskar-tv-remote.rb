@@ -7,7 +7,7 @@ cask "beskar-tv-remote" do
   desc "Native macOS Menu Bar Apple TV remote & CLI controller"
   homepage "https://github.com/Arielkap/beskar-tv-remote"
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
   depends_on arch: :arm64
 
   app "BeskarTVRemote.app"
