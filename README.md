@@ -2,6 +2,8 @@
 
 Native macOS Menu Bar Apple TV remote (SwiftUI) + self-contained Companion/AirPlay daemon (`pyatv`) + zero-dependency `beskar-tv` CLI for terminal and AI agent automation.
 
+![Beskar TV Remote UI](docs/screenshot.png)
+
 ## Features
 - **Menu Bar & Pop-Out Window:** Compact D-pad, Play/Pause, skip ±15s, volume, power toggle, Now Playing progress, and full Mac keyboard navigation (`↑ ↓ ← →`, `Return`, `Esc`, `Space`).
 - **Mac Keyboard Passthrough:** Paste passwords or search terms directly from macOS into Apple TV text fields (`Cmd+V` + `Enter`).
