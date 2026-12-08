@@ -1,0 +1,17 @@
+[project]
+name = "beskar-tv-remote"
+version = "1.0.0"
+description = "Beskar TV Remote — local Apple TV daemon and CLI for macOS"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pyatv==0.18.0",
+    "srptools==1.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==8.3.5",
+]
+build = [
+    "pyinstaller==6.22.3",
+]

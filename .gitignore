@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+app/.build/
+app/BeskarTVRemote.app/
+*.dmg
+.DS_Store
+.env
+*.sock
+*.lock
+credentials.json
