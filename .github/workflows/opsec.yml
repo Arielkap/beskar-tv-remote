@@ -1,0 +1,20 @@
+name: ContextGuard OPSEC
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  opsec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ContextGuard OPSEC scan
+        uses: Arielkap/contextguard@main
+        with:
+          command: opsec
+          path: .
