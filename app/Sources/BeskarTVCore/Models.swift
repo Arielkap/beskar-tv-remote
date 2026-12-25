@@ -129,6 +129,48 @@ public struct LaunchResponse: Codable, Sendable {
     public let name: String
 }
 
+public struct LanguageTrack: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { identifier }
+    public let identifier: String
+    public let label: String
+    public let languageTag: String?
+    public let selected: Bool
+    public let allowEmpty: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case identifier, label, selected
+        case languageTag = "language_tag"
+        case allowEmpty = "allow_empty"
+    }
+}
+
+public struct MediaOptionsResponse: Codable, Sendable, Equatable {
+    public let captionMode: Int?
+    public let airplayPaired: Bool
+    public let mrpAvailable: Bool
+    public let audio: [LanguageTrack]
+    public let subtitles: [LanguageTrack]
+
+    enum CodingKeys: String, CodingKey {
+        case audio, subtitles
+        case captionMode = "caption_mode"
+        case airplayPaired = "airplay_paired"
+        case mrpAvailable = "mrp_available"
+    }
+}
+
+public struct LanguageSwitchResponse: Codable, Sendable {
+    public let source: String?
+    public let captionMode: Int?
+    public let selected: String?
+    public let label: String
+
+    enum CodingKeys: String, CodingKey {
+        case source, selected, label
+        case captionMode = "caption_mode"
+    }
+}
+
 public struct TypeTextResponse: Codable, Sendable {
     public let sentChars: Int
     public let mode: String

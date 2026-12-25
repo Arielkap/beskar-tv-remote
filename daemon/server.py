@@ -6,13 +6,19 @@ import asyncio
 import json
 import logging
 import os
+import plistlib
 import signal
 import sys
+import warnings
 from pathlib import Path
+from plistlib import UID
 from typing import Any
 
 import pyatv
-from pyatv import const, interface
+from pyatv import const, exceptions, interface
+from pyatv.protocols.companion.api import MediaControlCommand
+from pyatv.protocols.mrp import messages as mrp_messages
+from pyatv.protocols.mrp import protobuf as mrp_protobuf
 
 from daemon.protocol import (
     ALLOWED_COMMANDS,
@@ -316,6 +322,7 @@ class BeskarTvDaemon:
             cred = handler.service.credentials
             if cred:
                 self.store.save_credential(dev_id, proto_name, str(cred))
+            await self._disconnect()
             self._tracker.pin_submitted(True)
             LOG.info("pair_submit succeeded: device=%s protocol=%s", dev_id, proto_name)
             return {
@@ -415,9 +422,17 @@ class BeskarTvDaemon:
         iface_name, method_name = ALLOWED_COMMANDS[cmd]
 
         async def _run(atv: interface.AppleTV) -> None:
-            iface = getattr(atv, iface_name)
-            fn = getattr(iface, method_name)
-            await fn()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                iface = getattr(atv, iface_name)
+                fn = getattr(iface, method_name)
+                try:
+                    await fn()
+                except exceptions.NotSupportedError:
+                    if cmd in ("volume_up", "volume_down") and iface_name != "audio":
+                        await getattr(atv.audio, method_name)()
+                    else:
+                        raise
 
         await self._run_on_atv(_run, timeout=timeout)
         return {"executed": cmd}
@@ -478,54 +493,414 @@ class BeskarTvDaemon:
         await self._run_on_atv(_run, timeout=timeout)
         return {"sent_chars": len(clean), "mode": "append" if append else "set"}
 
+    @staticmethod
+    def _companion_api(atv: interface.AppleTV):
+        rc = getattr(atv, "remote_control", None)
+        for inst in getattr(rc, "instances", []) if rc is not None else []:
+            api = getattr(inst, "api", None)
+            if api is not None and hasattr(api, "mediacontrol_command"):
+                return api
+        main_inst = getattr(rc, "main_instance", None)
+        api = getattr(main_inst, "api", None)
+        if api is not None and hasattr(api, "mediacontrol_command"):
+            return api
+        return None
+
+    @staticmethod
+    def _mrp_psm(atv: interface.AppleTV):
+        meta = getattr(atv, "metadata", None)
+        for inst in getattr(meta, "instances", []) if meta is not None else []:
+            psm = getattr(inst, "psm", None)
+            if psm is not None and getattr(psm, "protocol", None) is not None:
+                return psm
+        main_inst = getattr(meta, "main_instance", None)
+        psm = getattr(main_inst, "psm", None)
+        if psm is not None and getattr(psm, "protocol", None) is not None:
+            return psm
+        return None
+
+    async def _fetch_caption_mode(self, atv: interface.AppleTV) -> int | None:
+        api = self._companion_api(atv)
+        if api is None:
+            return None
+        try:
+            resp = await api.mediacontrol_command(MediaControlCommand.GetCaptionSettings)
+            val = (resp or {}).get("_c", {}).get("_mcs")
+            return int(val) if isinstance(val, int) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _archive_language_option(opt: Any) -> bytes:
+        """Encode MRP LanguageOption as NSKeyedArchiver binary plist expected by Apple MediaRemote."""
+        pb_bytes = opt.SerializeToString()
+        chars = [str(c) for c in (list(getattr(opt, "characteristics", []) or []))]
+        objects: list[Any] = [
+            "$null",
+            {
+                "$class": UID(9),
+                "kMRLanguageOptionDisplayName": UID(3),
+                "kMRLanguageOptionType": int(getattr(opt, "type", 0) or 0),
+                "KMRLanguageOptionCharacteristics": UID(10) if chars else UID(0),
+                "kMRLanguageOptionIdentifier": UID(4),
+                "protobuf": UID(5),
+                "kMRLanguageOptionLanguageTag": UID(2),
+            },
+            str(getattr(opt, "languageTag", "") or ""),
+            str(getattr(opt, "displayName", "") or ""),
+            str(getattr(opt, "identifier", "") or ""),
+            {"data": UID(6), "$class": UID(8)},
+            {"NS.data": pb_bytes, "$class": UID(7)},
+            {"$classname": "NSMutableData", "$classes": ["NSMutableData", "NSData", "NSObject"]},
+            {"$classname": "_MRLanguageOptionProtobuf", "$classes": ["_MRLanguageOptionProtobuf", "PBCodable", "NSObject"]},
+            {"$classname": "MRLanguageOption", "$classes": ["MRLanguageOption", "NSObject"]},
+        ]
+        if chars:
+            base_idx = 11
+            objects.append(
+                {
+                    "NS.objects": [UID(base_idx + i) for i in range(len(chars))],
+                    "$class": UID(base_idx + len(chars)),
+                }
+            )
+            objects.extend(chars)
+            objects.append(
+                {"$classname": "NSMutableArray", "$classes": ["NSMutableArray", "NSArray", "NSObject"]}
+            )
+        payload = {
+            "$version": 100000,
+            "$archiver": "NSKeyedArchiver",
+            "$top": {"root": UID(1)},
+            "$objects": objects,
+        }
+        return plistlib.dumps(payload, fmt=plistlib.FMT_BINARY)
+
+    async def _fetch_mrp_languages(
+        self, atv: interface.AppleTV
+    ) -> tuple[bool, Any, str | None, list[tuple[dict[str, Any], Any]], list[tuple[dict[str, Any], Any]]]:
+        psm = self._mrp_psm(atv)
+        if psm is None:
+            return False, None, None, [], []
+
+        location = getattr(getattr(psm, "playing", None), "location", 0) or 0
+        req_msg = mrp_messages.playback_queue_request(location, width=-1, height=-1)
+        req_inner = mrp_protobuf.extract_inner(req_msg)
+        req_inner.includeLanguageOptions = True
+        req_inner.includeMetadata = True
+
+        resp = await psm.protocol.send_and_receive(req_msg)
+        if not resp or not resp.HasField("type"):
+            return True, None, None, [], []
+
+        pq_inner = mrp_protobuf.extract_inner(resp)
+        player_path = getattr(pq_inner, "playerPath", None)
+        pq = pq_inner.playbackQueue
+        items = list(getattr(pq, "contentItems", []) or [])
+        if not items:
+            return True, player_path, None, [], []
+        idx = location if 0 <= location < len(items) else 0
+        item = items[idx]
+        item_id = getattr(item, "identifier", None) or None
+
+        active_ids: set[str] = set()
+        for cur in list(getattr(item, "currentLanguageOptions", []) or []):
+            if cur.identifier:
+                active_ids.add(cur.identifier)
+            elif cur.displayName or cur.languageTag:
+                active_ids.add(f"{cur.type}:{cur.languageTag}:{cur.displayName}")
+
+        audio_tracks: list[tuple[dict[str, Any], Any]] = []
+        subtitle_tracks: list[tuple[dict[str, Any], Any]] = []
+
+        for group in list(getattr(item, "availableLanguageOptions", []) or []):
+            allow_empty = bool(getattr(group, "allowEmptySelection", False))
+            for opt in list(getattr(group, "languageOptions", []) or []):
+                opt_key = opt.identifier or f"{opt.type}:{opt.languageTag}:{opt.displayName}"
+                label = (opt.displayName or opt.languageTag or opt.identifier or "Unknown").strip()
+                entry = {
+                    "identifier": opt.identifier or opt_key,
+                    "label": label,
+                    "language_tag": opt.languageTag or "",
+                    "selected": opt_key in active_ids,
+                    "allow_empty": allow_empty,
+                }
+                if opt.type == 0:
+                    audio_tracks.append((entry, opt))
+                elif opt.type == 1:
+                    subtitle_tracks.append((entry, opt))
+
+        return True, player_path, item_id, audio_tracks, subtitle_tracks
+
+    async def get_media_options(self, timeout: float = DEFAULT_TIMEOUT_SEC) -> dict[str, Any]:
+        dev_id = self.store.selected_device_id
+        airplay_paired = bool(dev_id and self.store.get_credentials(dev_id).get("airplay"))
+
+        async def _run(atv: interface.AppleTV) -> dict[str, Any]:
+            cap_mode = await self._fetch_caption_mode(atv)
+            mrp_avail, _, _, audio_pairs, sub_pairs = await self._fetch_mrp_languages(atv)
+            return {
+                "caption_mode": cap_mode,
+                "airplay_paired": airplay_paired,
+                "mrp_available": mrp_avail,
+                "audio": [e for e, _ in audio_pairs],
+                "subtitles": [e for e, _ in sub_pairs],
+            }
+
+        return await self._run_on_atv(_run, timeout=timeout)
+
+    async def _send_mrp_language_cmd(
+        self,
+        atv: interface.AppleTV,
+        cmd_id: int,
+        raw_opt: Any,
+        player_path: Any = None,
+        item_id: str | None = None,
+    ) -> None:
+        psm = self._mrp_psm(atv)
+        if psm is None:
+            raise DaemonError("NOT_SUPPORTED", "Brak aktywnego połączenia MRP")
+        opts: dict[str, Any] = {"languageOption": self._archive_language_option(raw_opt)}
+        if item_id:
+            opts["contentItemID"] = item_id
+            opts["nowPlayingContentItemID"] = item_id
+        msg = mrp_messages.command(cmd_id, **opts)
+        if player_path is not None and player_path.ByteSize() > 0:
+            mrp_protobuf.extract_inner(msg).playerPath.CopyFrom(player_path)
+        resp = await psm.protocol.send_and_receive(msg)
+        inner = mrp_protobuf.extract_inner(resp)
+        if inner.sendError != mrp_protobuf.SendError.NoError:
+            raise DaemonError(
+                "COMMAND_FAILED",
+                f"Language command failed ({mrp_protobuf.SendError.Enum.Name(inner.sendError)})",
+            )
+        if getattr(inner, "handlerReturnStatus", 0) != mrp_protobuf.HandlerReturnStatus.Success:
+            status_name = mrp_protobuf.HandlerReturnStatus.Enum.Name(inner.handlerReturnStatus)
+            raise DaemonError("COMMAND_FAILED", f"Odtwarzacz odrzucił zmianę ({status_name})")
+
+    async def set_subtitles(
+        self,
+        identifier: str | None = None,
+        disable: bool = False,
+        caption_mode: int | None = None,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        if caption_mode is not None and caption_mode not in (1, 2, 3):
+            raise ValidationError("caption_mode must be 1, 2, or 3")
+
+        async def _run(atv: interface.AppleTV) -> dict[str, Any]:
+            api = self._companion_api(atv)
+            if caption_mode is not None:
+                if api is None:
+                    raise DaemonError("NOT_SUPPORTED", "Companion audio/caption API unavailable")
+                await api.mediacontrol_command(MediaControlCommand.SetCaptionSettings, {"_mcs": caption_mode})
+                return {"source": "companion", "caption_mode": caption_mode, "label": f"Tryb CC {caption_mode}"}
+
+            mrp_avail, player_path, item_id, _, sub_pairs = await self._fetch_mrp_languages(atv)
+            if mrp_avail and sub_pairs:
+                if disable:
+                    active_opt = next((opt for e, opt in sub_pairs if e["selected"]), sub_pairs[0][1])
+                    await self._send_mrp_language_cmd(
+                        atv,
+                        mrp_protobuf.CommandInfo_pb2.DisableLanguageOption,
+                        active_opt,
+                        player_path=player_path,
+                        item_id=item_id,
+                    )
+                    return {"source": "mrp", "selected": None, "label": "Napisy wyłączone"}
+
+                if identifier:
+                    chosen = next(((e, opt) for e, opt in sub_pairs if e["identifier"] == identifier), None)
+                    if chosen is None:
+                        raise ValidationError(f"Unknown subtitle identifier: {identifier}")
+                    await self._send_mrp_language_cmd(
+                        atv,
+                        mrp_protobuf.CommandInfo_pb2.EnableLanguageOption,
+                        chosen[1],
+                        player_path=player_path,
+                        item_id=item_id,
+                    )
+                    return {"source": "mrp", "selected": chosen[0]["identifier"], "label": chosen[0]["label"]}
+
+                # Cycle Off -> track[0] -> track[1] -> ... -> Off
+                cur_idx = next((idx for idx, (e, _) in enumerate(sub_pairs) if e["selected"]), None)
+                if cur_idx is None:
+                    entry, opt = sub_pairs[0]
+                    await self._send_mrp_language_cmd(
+                        atv,
+                        mrp_protobuf.CommandInfo_pb2.EnableLanguageOption,
+                        opt,
+                        player_path=player_path,
+                        item_id=item_id,
+                    )
+                    return {"source": "mrp", "selected": entry["identifier"], "label": entry["label"]}
+                if cur_idx + 1 < len(sub_pairs):
+                    entry, opt = sub_pairs[cur_idx + 1]
+                    await self._send_mrp_language_cmd(
+                        atv,
+                        mrp_protobuf.CommandInfo_pb2.EnableLanguageOption,
+                        opt,
+                        player_path=player_path,
+                        item_id=item_id,
+                    )
+                    return {"source": "mrp", "selected": entry["identifier"], "label": entry["label"]}
+                _, opt = sub_pairs[cur_idx]
+                await self._send_mrp_language_cmd(
+                    atv,
+                    mrp_protobuf.CommandInfo_pb2.DisableLanguageOption,
+                    opt,
+                    player_path=player_path,
+                    item_id=item_id,
+                )
+                return {"source": "mrp", "selected": None, "label": "Napisy wyłączone"}
+
+            if api is None:
+                raise DaemonError("NOT_SUPPORTED", "Urządzenie nie obsługuje przełączania napisów")
+            current = await self._fetch_caption_mode(atv)
+            # Cycle 1 -> 2 -> 3 -> 1 cleanly across all tvOS caption settings
+            next_mode = {1: 2, 2: 3, 3: 1}.get(current or 1, 2)
+            await api.mediacontrol_command(MediaControlCommand.SetCaptionSettings, {"_mcs": next_mode})
+            return {"source": "companion", "caption_mode": next_mode, "label": f"Napisy (tryb {next_mode}/3)"}
+
+        return await self._run_on_atv(_run, timeout=timeout)
+
+    async def set_audio_language(
+        self,
+        identifier: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        dev_id = self.store.selected_device_id
+        airplay_paired = bool(dev_id and self.store.get_credentials(dev_id).get("airplay"))
+
+        async def _run(atv: interface.AppleTV) -> dict[str, Any]:
+            mrp_avail, player_path, item_id, audio_pairs, _ = await self._fetch_mrp_languages(atv)
+            if not mrp_avail:
+                if not airplay_paired:
+                    raise DaemonError(
+                        "AIRPLAY_PAIRING_REQUIRED",
+                        "Sparuj AirPlay, aby przełączać język audio z poziomu pilota.",
+                    )
+                raise DaemonError("NOT_SUPPORTED", "Kanał MRP nie jest aktywny dla tego odtwarzacza.")
+
+            if not audio_pairs:
+                raise DaemonError(
+                    "NO_AUDIO_TRACKS",
+                    "Aktywny ekran nie udostępnia listy ścieżek audio (w filmie użyj Strzałka ↓).",
+                )
+
+            if identifier:
+                chosen = next(((e, opt) for e, opt in audio_pairs if e["identifier"] == identifier), None)
+                if chosen is None:
+                    raise ValidationError(f"Unknown audio identifier: {identifier}")
+                await self._send_mrp_language_cmd(
+                    atv,
+                    mrp_protobuf.CommandInfo_pb2.EnableLanguageOption,
+                    chosen[1],
+                    player_path=player_path,
+                    item_id=item_id,
+                )
+                return {"source": "mrp", "selected": chosen[0]["identifier"], "label": chosen[0]["label"]}
+
+            cur_idx = next((idx for idx, (e, _) in enumerate(audio_pairs) if e["selected"]), -1)
+            next_idx = (cur_idx + 1) % len(audio_pairs)
+            entry, opt = audio_pairs[next_idx]
+            await self._send_mrp_language_cmd(
+                atv,
+                mrp_protobuf.CommandInfo_pb2.EnableLanguageOption,
+                opt,
+                player_path=player_path,
+                item_id=item_id,
+            )
+            return {"source": "mrp", "selected": entry["identifier"], "label": entry["label"]}
+
+        return await self._run_on_atv(_run, timeout=timeout)
+
     async def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(req, dict):
             return {"ok": False, "error": {"code": "INVALID_REQUEST", "message": "Request must be a JSON object"}}
 
         action = req.get("action")
         timeout = clamp_timeout(req.get("timeout"))
+        lock_wait = (
+            min(timeout, 2.0)
+            if action in ("command", "status", "type_text", "launch", "media_options", "set_subtitles", "set_audio_language")
+            else timeout
+        )
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
 
         try:
-            async with self._op_lock:
+            try:
+                await asyncio.wait_for(self._op_lock.acquire(), timeout=lock_wait)
+            except asyncio.TimeoutError:
+                LOG.warning("busy dropping queued action=%s after %.2fs wait", action, lock_wait)
+                return {
+                    "ok": False,
+                    "error": {"code": "BUSY", "message": "Daemon busy; stale request dropped"},
+                }
+
+            try:
+                elapsed = loop.time() - started_at
+                exec_timeout = max(1.0, timeout - elapsed)
                 if action == "ping":
                     return {"ok": True, "data": {"pong": True, "pid": os.getpid()}}
                 if action == "scan":
-                    data = await self.scan(include_all=bool(req.get("include_all", False)), timeout=timeout)
+                    data = await self.scan(include_all=bool(req.get("include_all", False)), timeout=exec_timeout)
                     return {"ok": True, "data": {"devices": data}}
                 if action == "devices":
                     return {"ok": True, "data": {"devices": self.store.list_devices(), "selected_device_id": self.store.selected_device_id}}
                 if action == "select_device":
-                    data = await self.select_device(str(req.get("target") or ""), timeout=timeout)
+                    data = await self.select_device(str(req.get("target") or ""), timeout=exec_timeout)
                     return {"ok": True, "data": data}
                 if action == "pair_start":
                     data = await self.pair_start(
                         device_id=req.get("device_id"),
                         protocol=req.get("protocol", "companion"),
-                        timeout=timeout,
+                        timeout=exec_timeout,
                     )
                     return {"ok": True, "data": data}
                 if action == "pair_submit":
-                    data = await self.pair_submit(req.get("pin", ""), timeout=timeout)
+                    data = await self.pair_submit(req.get("pin", ""), timeout=exec_timeout)
                     return {"ok": True, "data": data}
                 if action == "pair_cancel":
                     data = await self.pair_cancel()
                     return {"ok": True, "data": data}
                 if action == "status":
-                    data = await self.status(timeout=timeout)
+                    data = await self.status(timeout=exec_timeout)
                     return {"ok": True, "data": data}
                 if action == "command":
-                    data = await self.execute_command(req.get("command", ""), timeout=timeout)
+                    data = await self.execute_command(req.get("command", ""), timeout=exec_timeout)
                     return {"ok": True, "data": data}
                 if action == "apps":
-                    data = await self.list_apps(timeout=timeout)
+                    data = await self.list_apps(timeout=exec_timeout)
                     return {"ok": True, "data": {"apps": data}}
                 if action == "launch":
-                    data = await self.launch_app(req.get("target", ""), timeout=timeout)
+                    data = await self.launch_app(req.get("target", ""), timeout=exec_timeout)
                     return {"ok": True, "data": data}
                 if action == "type_text":
-                    data = await self.type_text(req.get("text", ""), append=bool(req.get("append", False)), timeout=timeout)
+                    data = await self.type_text(req.get("text", ""), append=bool(req.get("append", False)), timeout=exec_timeout)
+                    return {"ok": True, "data": data}
+                if action == "media_options":
+                    data = await self.get_media_options(timeout=exec_timeout)
+                    return {"ok": True, "data": data}
+                if action == "set_subtitles":
+                    raw_mode = req.get("caption_mode")
+                    cap_mode = int(raw_mode) if raw_mode is not None else None
+                    data = await self.set_subtitles(
+                        identifier=req.get("identifier"),
+                        disable=bool(req.get("disable", False)),
+                        caption_mode=cap_mode,
+                        timeout=exec_timeout,
+                    )
+                    return {"ok": True, "data": data}
+                if action == "set_audio_language":
+                    data = await self.set_audio_language(
+                        identifier=req.get("identifier"),
+                        timeout=exec_timeout,
+                    )
                     return {"ok": True, "data": data}
                 return {"ok": False, "error": {"code": "UNKNOWN_ACTION", "message": f"Unknown action: {action}"}}
+            finally:
+                self._op_lock.release()
         except ValidationError as exc:
             LOG.warning("validation error for action=%s: %s", action, exc)
             return {"ok": False, "error": {"code": "INVALID_INPUT", "message": str(exc)}}
@@ -559,11 +934,11 @@ async def handle_client(daemon: BeskarTvDaemon, reader: asyncio.StreamReader, wr
                 resp = await daemon.handle_request(req)
         writer.write((json.dumps(resp) + "\n").encode("utf-8"))
         await writer.drain()
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
         pass
     finally:
-        writer.close()
         try:
+            writer.close()
             await writer.wait_closed()
         except Exception:
             pass

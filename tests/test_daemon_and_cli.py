@@ -335,3 +335,168 @@ def test_cli_exit_codes_and_json_output(capsys):
         assert rc == 0
     captured = capsys.readouterr()
     assert "OK: home" in captured.out
+
+
+def test_volume_commands_route_to_remote_control_without_audio_hang(tmp_path: Path):
+    """volume_up / volume_down must use HID remote_control (no 5s CompanionAudio wait)."""
+
+    async def _run():
+        store = CredentialStore(config_dir=tmp_path / "cfg")
+        store.upsert_device("ATV-VOL", "Living Room TV", "AppleTV18,1", "127.0.0.1")
+        store.save_credential("ATV-VOL", "companion", "COMP_CRED")
+        store.set_selected_device("ATV-VOL")
+
+        daemon = BeskarTvDaemon(store=store)
+        fake_cfg = MagicMock()
+        fake_cfg.identifier = "ATV-VOL"
+        fake_cfg.name = "Living Room TV"
+        daemon._configs["ATV-VOL"] = fake_cfg
+
+        fake_atv = MagicMock()
+        fake_atv.remote_control.volume_up = AsyncMock()
+        fake_atv.remote_control.volume_down = AsyncMock()
+        fake_atv.audio.volume_up = AsyncMock(side_effect=AssertionError("must not call audio.volume_up"))
+        fake_atv.audio.volume_down = AsyncMock(side_effect=AssertionError("must not call audio.volume_down"))
+        fake_atv.close = MagicMock()
+
+        with patch("daemon.server.pyatv.connect", AsyncMock(return_value=fake_atv)):
+            up_res = await daemon.handle_request({"action": "command", "command": "volume_up"})
+            down_res = await daemon.handle_request({"action": "command", "command": "volume_down"})
+
+        assert up_res == {"ok": True, "data": {"executed": "volume_up"}}
+        assert down_res == {"ok": True, "data": {"executed": "volume_down"}}
+        fake_atv.remote_control.volume_up.assert_awaited_once()
+        fake_atv.remote_control.volume_down.assert_awaited_once()
+        await daemon.close()
+
+    asyncio.run(_run())
+
+
+def test_stale_queued_command_drops_with_busy_when_lock_held(tmp_path: Path):
+    """Requests queued past timeout budget must return BUSY and never execute later."""
+
+    async def _run():
+        store = CredentialStore(config_dir=tmp_path / "cfg")
+        daemon = BeskarTvDaemon(store=store)
+        daemon.execute_command = AsyncMock(return_value={"executed": "volume_up"})  # type: ignore[method-assign]
+
+        await daemon._op_lock.acquire()
+        try:
+            resp = await daemon.handle_request({"action": "command", "command": "volume_up", "timeout": 1.0})
+        finally:
+            daemon._op_lock.release()
+
+        assert resp["ok"] is False
+        assert resp["error"]["code"] == "BUSY"
+        daemon.execute_command.assert_not_called()
+        await daemon.close()
+
+    asyncio.run(_run())
+
+
+def test_companion_caption_toggle_and_mrp_language_tracks(tmp_path: Path):
+    """Subtitles cycle Companion CC when MRP absent; MRP switches audio & subtitle tracks when present."""
+    from pyatv.protocols.mrp import protobuf as mrp_protobuf
+
+    async def _run():
+        store = CredentialStore(config_dir=tmp_path / "cfg")
+        store.upsert_device("ATV-SUB", "Living Room TV", "AppleTV18,1", "127.0.0.1")
+        store.save_credential("ATV-SUB", "companion", "COMP_CRED")
+        store.set_selected_device("ATV-SUB")
+
+        daemon = BeskarTvDaemon(store=store)
+        fake_cfg = MagicMock()
+        fake_cfg.identifier = "ATV-SUB"
+        fake_cfg.name = "Living Room TV"
+        daemon._configs["ATV-SUB"] = fake_cfg
+
+        fake_api = MagicMock()
+        fake_api.mediacontrol_command = AsyncMock(
+            side_effect=[
+                {"_c": {"_mcs": 3}},  # media_options GetCaptionSettings
+                {"_c": {"_mcs": 3}},  # set_subtitles GetCaptionSettings
+                {"_c": {}},           # set_subtitles SetCaptionSettings(1)
+            ]
+        )
+        fake_rc_inst = SimpleNamespace(api=fake_api)
+        fake_atv = MagicMock()
+        fake_atv.remote_control.instances = [fake_rc_inst]
+        fake_atv.remote_control.main_instance = fake_rc_inst
+        fake_atv.metadata.instances = []
+        fake_atv.metadata.main_instance = SimpleNamespace()
+        fake_atv.close = MagicMock()
+
+        with patch("daemon.server.pyatv.connect", AsyncMock(return_value=fake_atv)):
+            opts = await daemon.handle_request({"action": "media_options"})
+            assert opts["ok"] is True
+            assert opts["data"]["caption_mode"] == 3
+            assert opts["data"]["mrp_available"] is False
+
+            sub_cycle = await daemon.handle_request({"action": "set_subtitles"})
+            assert sub_cycle["ok"] is True
+            assert sub_cycle["data"]["source"] == "companion"
+            assert sub_cycle["data"]["caption_mode"] == 1
+
+            # Audio without AirPlay pairing returns AIRPLAY_PAIRING_REQUIRED
+            no_airplay = await daemon.handle_request({"action": "set_audio_language"})
+            assert no_airplay["ok"] is False
+            assert no_airplay["error"]["code"] == "AIRPLAY_PAIRING_REQUIRED"
+
+        # Now attach mocked MRP protocol with audio & subtitle tracks
+        audio_en = mrp_protobuf.LanguageOption(type=0, languageTag="en", displayName="English", identifier="aud-en")
+        audio_pl = mrp_protobuf.LanguageOption(type=0, languageTag="pl", displayName="Polski", identifier="aud-pl")
+        sub_pl = mrp_protobuf.LanguageOption(type=1, languageTag="pl", displayName="Polski", identifier="sub-pl")
+
+        pq_resp = mrp_protobuf.ProtocolMessage()
+        pq_resp.type = mrp_protobuf.SET_STATE_MESSAGE
+        ss = mrp_protobuf.extract_inner(pq_resp)
+        item = ss.playbackQueue.contentItems.add()
+        item.identifier = "item-1"
+        item.currentLanguageOptions.append(audio_en)
+        g_aud = item.availableLanguageOptions.add()
+        g_aud.allowEmptySelection = False
+        g_aud.languageOptions.extend([audio_en, audio_pl])
+        g_sub = item.availableLanguageOptions.add()
+        g_sub.allowEmptySelection = True
+        g_sub.languageOptions.extend([sub_pl])
+
+        cmd_ok = mrp_protobuf.ProtocolMessage()
+        cmd_ok.type = mrp_protobuf.SEND_COMMAND_RESULT_MESSAGE
+        res_inner = mrp_protobuf.extract_inner(cmd_ok)
+        res_inner.sendError = mrp_protobuf.SendError.NoError
+        res_inner.handlerReturnStatus = mrp_protobuf.HandlerReturnStatus.Success
+
+        mock_mrp_proto = MagicMock()
+        mock_mrp_proto.send_and_receive = AsyncMock(side_effect=[pq_resp, cmd_ok, pq_resp, cmd_ok, pq_resp])
+        fake_psm = SimpleNamespace(protocol=mock_mrp_proto, playing=SimpleNamespace(location=0))
+        fake_atv.metadata.instances = [SimpleNamespace(psm=fake_psm)]
+        store.save_credential("ATV-SUB", "airplay", "AIRPLAY_CRED")
+
+        with patch("daemon.server.pyatv.connect", AsyncMock(return_value=fake_atv)):
+            aud_res = await daemon.handle_request({"action": "set_audio_language"})
+            assert aud_res == {"ok": True, "data": {"source": "mrp", "selected": "aud-pl", "label": "Polski"}}
+            sent_cmd_msg = mrp_protobuf.extract_inner(mock_mrp_proto.send_and_receive.call_args_list[1].args[0])
+            assert sent_cmd_msg.options.contentItemID == "item-1"
+            assert sent_cmd_msg.options.languageOption.startswith(b"bplist00")
+            sub_res = await daemon.handle_request({"action": "set_subtitles"})
+            assert sub_res == {"ok": True, "data": {"source": "mrp", "selected": "sub-pl", "label": "Polski"}}
+            opts2 = await daemon.handle_request({"action": "media_options"})
+            assert opts2["ok"] is True
+            assert len(opts2["data"]["audio"]) == 2
+            assert opts2["data"]["subtitles"][0]["identifier"] == "sub-pl"
+
+        # If tvOS returns handlerReturnStatus=CommandFailed, daemon must report failure loudly.
+        cmd_fail = mrp_protobuf.ProtocolMessage()
+        cmd_fail.type = mrp_protobuf.SEND_COMMAND_RESULT_MESSAGE
+        fail_inner = mrp_protobuf.extract_inner(cmd_fail)
+        fail_inner.sendError = mrp_protobuf.SendError.NoError
+        fail_inner.handlerReturnStatus = mrp_protobuf.HandlerReturnStatus.CommandFailed
+        mock_mrp_proto.send_and_receive = AsyncMock(side_effect=[pq_resp, cmd_fail])
+        with patch("daemon.server.pyatv.connect", AsyncMock(return_value=fake_atv)):
+            fail_res = await daemon.handle_request({"action": "set_audio_language"})
+            assert fail_res["ok"] is False
+            assert fail_res["error"]["code"] == "COMMAND_FAILED"
+
+        await daemon.close()
+
+    asyncio.run(_run())

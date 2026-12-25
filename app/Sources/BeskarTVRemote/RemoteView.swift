@@ -39,7 +39,7 @@ struct RemoteView: View {
         .foregroundColor(BeskarTheme.silver)
         .onAppear {
             NSApplication.shared.activate(ignoringOtherApps: true)
-            state.startPolling()
+            state.viewAppeared()
         }
         .onChange(of: state.isPairingSheetVisible) { _, visible in
             if visible {
@@ -48,33 +48,34 @@ struct RemoteView: View {
             }
         }
         .onDisappear {
-            if !isStandaloneWindow {
-                state.stopPolling()
-            }
+            state.viewDisappeared()
         }
         .onKeyPress { press in
             guard focusedField == nil else { return .ignored }
             switch press.key {
             case .upArrow:
-                Task { await state.sendCommand("up") }
+                state.enqueueCommand("up")
                 return .handled
             case .downArrow:
-                Task { await state.sendCommand("down") }
+                state.enqueueCommand("down")
                 return .handled
             case .leftArrow:
-                Task { await state.sendCommand("left") }
+                state.enqueueCommand("left")
                 return .handled
             case .rightArrow:
-                Task { await state.sendCommand("right") }
+                state.enqueueCommand("right")
                 return .handled
             case .return:
-                Task { await state.sendCommand("select") }
+                guard press.phase != .repeat else { return .handled }
+                state.enqueueCommand("select")
                 return .handled
             case .escape:
-                Task { await state.sendCommand("menu") }
+                guard press.phase != .repeat else { return .handled }
+                state.enqueueCommand("menu")
                 return .handled
             case .space:
-                Task { await state.sendCommand("play_pause") }
+                guard press.phase != .repeat else { return .handled }
+                state.enqueueCommand("play_pause")
                 return .handled
             default:
                 return .ignored
@@ -337,7 +338,151 @@ struct RemoteView: View {
                 }
                 .buttonStyle(BeskarButtonStyle(compact: true))
             }
+
+            HStack(spacing: 8) {
+                splitOptionPill(
+                    title: subtitlesButtonTitle,
+                    systemImage: "captions.bubble.fill",
+                    highlighted: (state.mediaOptions?.subtitles.contains(where: \.selected) == true),
+                    primaryAction: { Task { await state.toggleSubtitles() } }
+                ) {
+                    if let subs = state.mediaOptions?.subtitles, !subs.isEmpty {
+                        Button("Wyłącz napisy") {
+                            Task { await state.toggleSubtitles(disable: true) }
+                        }
+                        ForEach(subs) { track in
+                            Button {
+                                Task { await state.toggleSubtitles(identifier: track.identifier) }
+                            } label: {
+                                if track.selected {
+                                    Label(track.label, systemImage: "checkmark")
+                                } else {
+                                    Text(track.label)
+                                }
+                            }
+                        }
+                        Divider()
+                    }
+                    ForEach([1, 2, 3], id: \.self) { mode in
+                        Button {
+                            Task { await state.toggleSubtitles(captionMode: mode) }
+                        } label: {
+                            let labelText = "Tryb CC \(mode)"
+                            if state.mediaOptions?.captionMode == mode {
+                                Label(labelText, systemImage: "checkmark")
+                            } else {
+                                Text(labelText)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Odśwież ścieżki") {
+                        Task { await state.loadMediaOptions() }
+                    }
+                }
+
+                splitOptionPill(
+                    title: languageButtonTitle,
+                    systemImage: "globe",
+                    highlighted: false,
+                    primaryAction: { Task { await state.cycleAudioLanguage() } }
+                ) {
+                    if let audioTracks = state.mediaOptions?.audio, !audioTracks.isEmpty {
+                        ForEach(audioTracks) { track in
+                            Button {
+                                Task { await state.cycleAudioLanguage(identifier: track.identifier) }
+                            } label: {
+                                if track.selected {
+                                    Label(track.label, systemImage: "checkmark")
+                                } else {
+                                    Text(track.label)
+                                }
+                            }
+                        }
+                        Divider()
+                    } else if !state.pairedProtocols.contains("airplay") && state.isReady {
+                        Button("Sparuj AirPlay (odblokuj języki)") {
+                            Task { await state.startPairing(protocolName: "airplay") }
+                        }
+                        Divider()
+                    }
+                    Button("Pasek opcji w filmie (↓)") {
+                        state.enqueueCommand("down")
+                    }
+                    Button("Odśwież ścieżki") {
+                        Task { await state.loadMediaOptions() }
+                    }
+                }
+            }
         }
+    }
+
+    private var subtitlesButtonTitle: String {
+        if let active = state.mediaOptions?.subtitles.first(where: \.selected) {
+            return "Napisy (\(active.languageTag ?? active.label))"
+        }
+        if let mode = state.mediaOptions?.captionMode {
+            return "Napisy (\(mode))"
+        }
+        return "Napisy"
+    }
+
+    private var languageButtonTitle: String {
+        if let active = state.mediaOptions?.audio.first(where: \.selected) {
+            let tag = active.languageTag?.uppercased() ?? active.label
+            return "Język (\(tag))"
+        }
+        return "Język"
+    }
+
+    @ViewBuilder
+    private func splitOptionPill<MenuContent: View>(
+        title: String,
+        systemImage: String,
+        highlighted: Bool,
+        primaryAction: @escaping () -> Void,
+        @ViewBuilder menuContent: @escaping () -> MenuContent
+    ) -> some View {
+        HStack(spacing: 0) {
+            Button(action: primaryAction) {
+                Label(title, systemImage: systemImage)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.plain)
+
+            Divider()
+                .frame(height: 16)
+                .overlay(BeskarTheme.steel.opacity(0.35))
+
+            Menu {
+                menuContent()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 7)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        .foregroundColor(highlighted ? .black : BeskarTheme.silver)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(highlighted ? BeskarTheme.accent : BeskarTheme.panel)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    highlighted ? BeskarTheme.accent : BeskarTheme.steel.opacity(0.4),
+                    lineWidth: 1
+                )
+        )
     }
 
     private var keyboardSection: some View {

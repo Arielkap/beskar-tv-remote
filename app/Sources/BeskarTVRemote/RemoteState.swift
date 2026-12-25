@@ -7,6 +7,7 @@ final class RemoteState: ObservableObject {
     @Published var status: RemoteStatus?
     @Published var devices: [AppleTVDevice] = []
     @Published var apps: [TVAppInfo] = []
+    @Published var mediaOptions: MediaOptionsResponse?
     @Published var isBusy: Bool = false
     @Published var feedbackText: String?
     @Published var errorMessage: String?
@@ -17,8 +18,20 @@ final class RemoteState: ObservableObject {
     @Published var textInput: String = ""
     @Published var showAllApps: Bool = false
 
+    private struct QueuedCommand {
+        let command: String
+        let enqueuedAt: Date
+    }
+
     private let client = DaemonClient()
     private var pollTask: Task<Void, Never>?
+    private var activeViews: Int = 0
+    private var commandPumpTask: Task<Void, Never>?
+    private var pendingCommands: [QueuedCommand] = []
+    private var isSendingCommand: Bool = false
+    private var lastCommandAt: Date = .distantPast
+    private let maxQueuedCommands = 4
+    private let commandStaleSeconds: TimeInterval = 2.5
 
     var selectedDeviceId: String {
         status?.selectedDevice?.id ?? devices.first(where: \.selected)?.id ?? ""
@@ -32,6 +45,18 @@ final class RemoteState: ObservableObject {
         status?.selectedDevice?.pairedProtocols ?? []
     }
 
+    func viewAppeared() {
+        activeViews += 1
+        startPolling()
+    }
+
+    func viewDisappeared() {
+        activeViews = max(0, activeViews - 1)
+        if activeViews == 0 {
+            stopPolling()
+        }
+    }
+
     func startPolling() {
         guard pollTask == nil else { return }
         pollTask = Task {
@@ -39,6 +64,10 @@ final class RemoteState: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(6))
                 if Task.isCancelled { break }
+                let recentlyActive = Date().timeIntervalSince(lastCommandAt) < 2.0
+                if isBusy || isSendingCommand || !pendingCommands.isEmpty || recentlyActive {
+                    continue
+                }
                 await refresh(silent: true)
             }
         }
@@ -56,6 +85,7 @@ final class RemoteState: ObservableObject {
         }
         defer { if !silent { isBusy = false } }
         do {
+            let previousTitle = status?.playing?.title
             let st: RemoteStatus = try await client.call(action: "status", timeoutSeconds: 8)
             status = st
             devices = st.devices
@@ -66,6 +96,9 @@ final class RemoteState: ObservableObject {
             }
             if st.state == "ready" && apps.isEmpty {
                 await loadApps(silent: true)
+            }
+            if st.state == "ready" && (mediaOptions == nil || st.playing?.title != previousTitle) {
+                await loadMediaOptions(silent: true)
             }
         } catch {
             if !silent {
@@ -163,20 +196,56 @@ final class RemoteState: ObservableObject {
     }
 
     func sendCommand(_ command: String) async {
-        errorMessage = nil
-        do {
-            let _: CommandResponse = try await client.call(
-                action: "command",
-                params: ["command": command],
-                timeoutSeconds: 8
-            )
-            feedbackText = command
-            if command == "play_pause" || command == "turn_on" || command == "turn_off" {
-                try? await Task.sleep(for: .milliseconds(350))
-                await refresh(silent: true)
+        enqueueCommand(command)
+    }
+
+    func enqueueCommand(_ command: String) {
+        guard pendingCommands.count < maxQueuedCommands else {
+            return
+        }
+        pendingCommands.append(QueuedCommand(command: command, enqueuedAt: Date()))
+        guard commandPumpTask == nil else { return }
+        commandPumpTask = Task {
+            await drainCommandQueue()
+        }
+    }
+
+    private func drainCommandQueue() async {
+        defer {
+            isSendingCommand = false
+            commandPumpTask = nil
+        }
+        var shouldRefreshAfter = false
+        while !pendingCommands.isEmpty {
+            let item = pendingCommands.removeFirst()
+            if Date().timeIntervalSince(item.enqueuedAt) > commandStaleSeconds {
+                continue
             }
-        } catch {
-            errorMessage = error.localizedDescription
+            isSendingCommand = true
+            lastCommandAt = Date()
+            errorMessage = nil
+            do {
+                let _: CommandResponse = try await client.call(
+                    action: "command",
+                    params: ["command": item.command, "timeout": 6],
+                    timeoutSeconds: 8
+                )
+                lastCommandAt = Date()
+                feedbackText = item.command
+                if item.command == "play_pause" || item.command == "turn_on" || item.command == "turn_off" {
+                    shouldRefreshAfter = true
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+                // Drop remaining queued clicks after a failure so delayed taps never replay later.
+                pendingCommands.removeAll()
+                break
+            }
+        }
+        isSendingCommand = false
+        if shouldRefreshAfter && pendingCommands.isEmpty {
+            try? await Task.sleep(for: .milliseconds(350))
+            await refresh(silent: true)
         }
     }
 
@@ -223,6 +292,57 @@ final class RemoteState: ObservableObject {
             feedbackText = "Uruchomiono \(res.name)"
             try? await Task.sleep(for: .milliseconds(400))
             await refresh(silent: true)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func loadMediaOptions(silent: Bool = false) async {
+        do {
+            let res: MediaOptionsResponse = try await client.call(action: "media_options", timeoutSeconds: 8)
+            mediaOptions = res
+        } catch {
+            if !silent {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func toggleSubtitles(identifier: String? = nil, disable: Bool = false, captionMode: Int? = nil) async {
+        errorMessage = nil
+        var params: [String: Any] = [:]
+        if let identifier { params["identifier"] = identifier }
+        if disable { params["disable"] = true }
+        if let captionMode { params["caption_mode"] = captionMode }
+        do {
+            let res: LanguageSwitchResponse = try await client.call(
+                action: "set_subtitles",
+                params: params,
+                timeoutSeconds: 8
+            )
+            feedbackText = res.label
+            await loadMediaOptions(silent: true)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func cycleAudioLanguage(identifier: String? = nil) async {
+        if !pairedProtocols.contains("airplay") && identifier == nil && (mediaOptions?.audio.isEmpty ?? true) {
+            await startPairing(protocolName: "airplay")
+            return
+        }
+        errorMessage = nil
+        var params: [String: Any] = [:]
+        if let identifier { params["identifier"] = identifier }
+        do {
+            let res: LanguageSwitchResponse = try await client.call(
+                action: "set_audio_language",
+                params: params,
+                timeoutSeconds: 8
+            )
+            feedbackText = "Język: \(res.label)"
+            await loadMediaOptions(silent: true)
         } catch {
             errorMessage = error.localizedDescription
         }

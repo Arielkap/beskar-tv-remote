@@ -200,6 +200,23 @@ def _print_result(res: dict[str, Any], as_json: bool) -> int:
         print(f"OK: wysłano {data['sent_chars']} znaków ({data['mode']})")
         return 0
 
+    if "caption_mode" in data and "audio" in data and "subtitles" in data:
+        print(f"Napisy (Companion CC tryb): {data.get('caption_mode')}")
+        audio_list = data.get("audio") or []
+        sub_list = data.get("subtitles") or []
+        if audio_list:
+            print("Język audio: " + ", ".join(f"{'*' if a.get('selected') else ''}{a.get('label')}" for a in audio_list))
+        else:
+            note = "wymaga sparowania AirPlay" if not data.get("airplay_paired") else "brak aktywnych ścieżek"
+            print(f"Język audio: ({note})")
+        if sub_list:
+            print("Ścieżki napisów: " + ", ".join(f"{'*' if s.get('selected') else ''}{s.get('label')}" for s in sub_list))
+        return 0
+
+    if "label" in data and ("caption_mode" in data or "source" in data):
+        print(f"OK: {data['label']}")
+        return 0
+
     print(json.dumps(data, ensure_ascii=False))
     return 0
 
@@ -245,6 +262,14 @@ def build_parser() -> argparse.ArgumentParser:
     s_type.add_argument("text")
     s_type.add_argument("--append", action="store_true")
 
+    sub.add_parser("media-options", parents=[common], help="Show subtitle and audio language options")
+
+    s_subs = sub.add_parser("subs", parents=[common], help="Cycle or set subtitles / closed captions")
+    s_subs.add_argument("target", nargs="?", default="cycle", help="cycle | off | 1 | 2 | 3 | <track-id>")
+
+    s_audio = sub.add_parser("audio", parents=[common], help="Switch audio language track (requires AirPlay pairing)")
+    s_audio.add_argument("target", nargs="?", default="next", help="next | <track-id>")
+
     s_daemon = sub.add_parser("daemon", parents=[common], help="Inspect or ping local daemon")
     s_daemon.add_argument("op", choices=("ping", "status"))
     return p
@@ -277,6 +302,23 @@ def main(argv: list[str] | None = None) -> int:
             return _print_result(rpc({"action": "launch", "target": args.target}), args.json)
         if args.subcmd == "type":
             return _print_result(rpc({"action": "type_text", "text": args.text, "append": args.append}), args.json)
+        if args.subcmd == "media-options":
+            return _print_result(rpc({"action": "media_options"}), args.json)
+        if args.subcmd == "subs":
+            tgt = (args.target or "cycle").strip()
+            if tgt == "cycle":
+                return _print_result(rpc({"action": "set_subtitles"}), args.json)
+            if tgt == "off":
+                return _print_result(rpc({"action": "set_subtitles", "disable": True}), args.json)
+            if tgt in ("1", "2", "3"):
+                return _print_result(rpc({"action": "set_subtitles", "caption_mode": int(tgt)}), args.json)
+            return _print_result(rpc({"action": "set_subtitles", "identifier": tgt}), args.json)
+        if args.subcmd == "audio":
+            tgt = (args.target or "next").strip()
+            payload: dict[str, Any] = {"action": "set_audio_language"}
+            if tgt != "next":
+                payload["identifier"] = tgt
+            return _print_result(rpc(payload), args.json)
         if args.subcmd == "daemon":
             if args.op == "ping":
                 return _print_result(rpc({"action": "ping"}), args.json)

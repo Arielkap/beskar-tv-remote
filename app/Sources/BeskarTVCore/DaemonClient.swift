@@ -4,6 +4,7 @@ import Foundation
 public enum DaemonClientError: LocalizedError, Sendable {
     case socketPathTooLong
     case daemonUnavailable(String)
+    case requestTimeout
     case remoteError(code: String, message: String)
     case invalidResponse(String)
 
@@ -13,6 +14,8 @@ public enum DaemonClientError: LocalizedError, Sendable {
             return "Ścieżka gniazda UNIX przekracza limit systemu."
         case .daemonUnavailable(let detail):
             return "Daemon Apple TV nie odpowiada: \(detail)"
+        case .requestTimeout:
+            return "Przekroczono czas odpowiedzi Apple TV."
         case .remoteError(_, let message):
             return message
         case .invalidResponse(let detail):
@@ -167,7 +170,7 @@ public final class DaemonClient: Sendable {
             return Darwin.send(fd, base, rawBuf.count, 0)
         }
         guard sentCount == lineData.count else {
-            throw DaemonClientError.daemonUnavailable("send() failed errno=\(errno)")
+            throw DaemonClientError.invalidResponse("Błąd wysyłania do daemona errno=\(errno)")
         }
 
         var responseData = Data()
@@ -182,7 +185,11 @@ public final class DaemonClient: Sendable {
             } else if count == 0 {
                 break
             } else {
-                throw DaemonClientError.daemonUnavailable("recv() timeout/error errno=\(errno)")
+                let err = errno
+                if err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT {
+                    throw DaemonClientError.requestTimeout
+                }
+                throw DaemonClientError.invalidResponse("Błąd odczytu odpowiedzi errno=\(err)")
             }
         }
 

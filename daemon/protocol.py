@@ -39,9 +39,9 @@ ALLOWED_COMMANDS: dict[str, tuple[str, str]] = {
     "previous": ("remote_control", "previous"),
     "skip_forward": ("remote_control", "skip_forward"),
     "skip_backward": ("remote_control", "skip_backward"),
-    # Audio
-    "volume_up": ("audio", "volume_up"),
-    "volume_down": ("audio", "volume_down"),
+    # Audio (HID volume keys via remote_control avoid CompanionAudio's 5s volume-event hang on HDMI-CEC/IR TVs)
+    "volume_up": ("remote_control", "volume_up"),
+    "volume_down": ("remote_control", "volume_down"),
     # Power
     "turn_on": ("power", "turn_on"),
     "turn_off": ("power", "turn_off"),
